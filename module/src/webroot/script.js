@@ -1,4 +1,7 @@
-const PROP_PATH = "/data/system/nyazygisk/module.prop";
+// Runtime module.prop is written by the monitor into the daemon work directory, which lives
+// on the /dev tmpfs (see workDirectory in build.gradle.kts). config.prop below is persistent
+// and stays on /data/system/nyazygisk.
+const PROP_PATH = "/dev/nyazygisk/module.prop";
 const CONFIG_PATH = "/data/system/nyazygisk/config.prop";
 const CONFIG_DIR = "/data/system/nyazygisk";
 const PACKAGES_LIST_PATH = "/data/system/packages.list";

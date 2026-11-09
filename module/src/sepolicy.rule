@@ -7,6 +7,22 @@ typeattribute zygisk_file mlstrustedobject
 allow domain zygisk_file dir {search getattr}
 allow domain zygisk_file sock_file {read write getattr open}
 
+# The daemon runtime directory lives on the /dev tmpfs (see workDirectory in
+# build.gradle.kts). Reaching the control socket and the injected libzygisk.so means
+# traversing /dev, labelled u:object_r:device:s0. The directory itself is relabelled to
+# system_file by zygisk-init.sh, which zygote and system_server already read and execute, so
+# only the /dev search needs a grant. device:dir search is mundane -- every domain opens /dev
+# nodes -- and is not a dirty-policy marker, unlike a zygote search on any data directory.
+allow domain device dir search
+
+# When a kernel will not let zygisk-init.sh relabel the /dev directory to system_file, it
+# falls back to a tmpfs mounted there with a fixed zygisk_file context, so the whole
+# directory -- injected library included -- is zygisk_file. These let the two injection
+# targets load it from there. They go unused on the normal path, where the library is
+# system_file.
+allow zygote zygisk_file file {getattr open read execute map}
+allow system_server zygisk_file file {getattr open read execute map}
+
 # Late load injects a system_server that is already running, and the injected library
 # pings the daemon before any mode-specific work, returning when that fails. It connects
 # as u:r:system_server:s0, so it needs the socket file and the listening socket. The

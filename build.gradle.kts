@@ -23,7 +23,12 @@ val minKsuVersion by extra(10940)
 val minKsudVersion by extra(11425)
 val maxKsuVersion by extra(50000)
 val minMagiskVersion by extra(26402)
-val workDirectory by extra("/data/system/nyazygisk")
+// Runtime directory for the daemon control socket and the injected libzygisk.so. It lives
+// on the pre-existing /dev tmpfs so zygote and system_server reach it by traversing /dev
+// (u:object_r:device:s0, which every process already searches) rather than a data directory.
+// Persistent WebUI settings (config.prop) stay on /data/system/nyazygisk -- see the config
+// paths in the loader, daemon and WebUI -- which survives reboot.
+val workDirectory by extra("/dev/nyazygisk")
 val updateJson by extra("https://www.nkbe.top/nyazygisk/zygisk.json")
 
 val androidMinSdkVersion by extra(25)
