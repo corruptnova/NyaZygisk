@@ -4,6 +4,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "types.hpp"
 
@@ -39,6 +40,12 @@ public:
     /// detached child, so its outcome is not reported back: the process is resumed
     /// uninjected and the status file simply never shows it as injected.
     bool rearm();
+
+    /// Returns the pids of this ABI's live zygotes: init's children whose executable is
+    /// program_path_ and whose cmdline identifies them as a zygote. system_server shares
+    /// the executable but is excluded, as in rearm(). Used by the monitor to pick a pid to
+    /// watch after injection, so the watch keys on the same identity the spawn path does.
+    std::vector<pid_t> find_live_zygotes() const;
 
     // Public methods for state modification
     const Status& get_status() const;

@@ -66,6 +66,7 @@ Both options are off by default and can be switched in the WebUI.
 
 * **Anonymous memory** (`anonymous_memory=1`): after specialization, turns the module mappings in `/proc/self/maps` into anonymous mappings. Some users have reported problems with it enabled, such as the system UI failing to start or `Monitor: NO`; if you see that, turn it off first.
 * **Custom linker** (`custom_linker=1`): loads modules with NyaZygisk's built-in ELF loader instead of the system linker, so they never enter its solist. If a module cannot be loaded this way, it falls back to the system linker.
+* **Detach from init after injection** (`detach_init_after_inject=1`): by default the monitor keeps `init` (PID 1) under `ptrace` for the whole uptime so it can intercept the zygote the instant it (re)starts. A tracer on `init` is itself observable, so with this option the monitor detaches from `init` once the zygote has been injected and instead waits on a `pidfd` for that zygote to exit; only then does it re-attach to `init` and catch the replacement. Already-running apps are unaffected, since they fork from the zygote that was already injected. The trade-off is a brief window around a zygote restart (a crash or a soft reboot) during which a just-forked process could start before the monitor re-attaches; that window is also when `init` is briefly traced again. Requires a kernel with `pidfd_open` (Linux 5.3+); on older kernels the monitor stays attached to `init` as before. A change takes effect at the next injection, so reboot or re-arm after toggling it.
 
 ## Requirements
 
