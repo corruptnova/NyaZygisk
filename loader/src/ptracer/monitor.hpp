@@ -120,6 +120,14 @@ public:
     RearmResult request_rearm();
     void notify_init_detached();
 
+    // Called when the daemon reports a zygote injected. When the opt-in
+    // detach_init_after_inject config flag is set, arms a pidfd watch on the live zygote
+    // and detaches from init, so init is not left under ptrace for the whole uptime.
+    void on_zygote_injected();
+    // Called from the pidfd handler when the watched zygote exits: re-seizes init and
+    // rescans, so the fresh zygote init respawns is caught again.
+    void on_watched_zygote_died();
+
     // Public Accessors for owned components
     ZygoteAbiManager &get_abi_manager();
     TracingState get_tracing_state() const;
@@ -142,6 +150,31 @@ private:
         AppMonitor &monitor_;
         std::vector<uint8_t> buf_;
         int sock_fd_ = -1;
+    };
+
+    // Watches a single zygote process through a pidfd. While armed, its fd is registered
+    // with the event loop and becomes readable when that zygote exits -- the monitor's cue
+    // to re-seize init. Nothing is ptraced here, so an at-rest scan of init sees it clean.
+    class ZygoteWatcher : public EventHandler {
+    public:
+        explicit ZygoteWatcher(AppMonitor &monitor) : monitor_(monitor) {}
+        int GetFd() override;
+        void HandleEvent(EventLoop &, uint32_t) override;
+        ~ZygoteWatcher() override;
+
+        // Returns false without arming if the kernel lacks pidfd_open or the pid is
+        // already gone; the caller then stays attached to init rather than detaching
+        // blind. On success the pidfd is registered with the loop.
+        bool Arm(EventLoop &loop, pid_t zygote_pid);
+        // Unregisters and closes the pidfd. Safe to call when not armed.
+        void Disarm(EventLoop &loop);
+        bool is_armed() const { return pidfd_ >= 0; }
+        pid_t armed_pid() const { return armed_pid_; }
+
+    private:
+        AppMonitor &monitor_;
+        int pidfd_ = -1;
+        pid_t armed_pid_ = -1;
     };
 
     class SigChldHandler : public EventHandler {
@@ -170,15 +203,24 @@ private:
 
     void set_tracing_state(TracingState state);
     void write_abi_status_section(std::string &status_text, const Status &daemon_status);
+    // Reads the opt-in detach_init_after_inject flag from config.prop afresh, so a WebUI
+    // change is picked up at the next injection without a full reboot.
+    bool detach_init_after_inject_enabled() const;
 
     // Owned Components (Declaration order must match initializer list)
     EventLoop event_loop_;
     SocketHandler socket_handler_;
     SigChldHandler ptrace_handler_;
+    ZygoteWatcher zygote_watcher_;
     ZygoteAbiManager zygote_;
 
     // Private State
     TracingState tracing_state_;
+    // True while the current detached state (STOPPING in transit, then WATCHING) was
+    // entered automatically after injection rather than by a user `ctl stop`. It decides
+    // whether notify_init_detached() parks in WATCHING (and keeps the pidfd watch) or in
+    // STOPPED.
+    bool auto_detached_ = false;
     std::string monitor_stop_reason_;
     std::string prop_path_;
     std::string pre_section_;

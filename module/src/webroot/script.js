@@ -4,7 +4,7 @@ const CONFIG_DIR = "/data/system_de/nyazygisk";
 const PACKAGES_LIST_PATH = "/data/system/packages.list";
 const MODULE_MARKER = "@@NZMOD@@ ";
 const LANG_STORAGE_KEY = "nyazygisk.lang";
-const GOOD_STATUSES = new Set(["running", "injected", "tracing"]);
+const GOOD_STATUSES = new Set(["running", "injected", "tracing", "watching"]);
 const BAD_STATUSES = new Set(["stopped", "exited", "crashed", "not_injected"]);
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
 
@@ -26,6 +26,7 @@ const I18N = {
     abi: "ABI",
     running: "Running",
     tracing: "Tracing",
+    watching: "Watching",
     stopped: "Stopped",
     exited: "Exited",
     injected: "Injected",
@@ -53,6 +54,8 @@ const I18N = {
     anonymous_memory_hint: "Hide module mappings after specialization",
     custom_linker: "Custom linker",
     custom_linker_hint: "Load modules without the system linker (experimental)",
+    detach_init_after_inject: "Detach from init after injection",
+    detach_init_after_inject_hint: "Stop tracing init once the zygote is injected; re-attach only when the zygote restarts (experimental)",
     plt_engine: "PLT hook engine",
     plt_engine_hint: "Hook implementation for ZN modules",
     app_exclude: "App exclusion",
@@ -88,6 +91,7 @@ const I18N = {
     abi: "ABI",
     running: "執行中",
     tracing: "追蹤中",
+    watching: "監視中",
     stopped: "已停止",
     exited: "已退出",
     injected: "已注入",
@@ -115,6 +119,8 @@ const I18N = {
     anonymous_memory_hint: "特化後隱藏模組的記憶體映射",
     custom_linker: "自訂鏈接器",
     custom_linker_hint: "不經過系統鏈接器載入模組（實驗性）",
+    detach_init_after_inject: "注入後與 init 分離",
+    detach_init_after_inject_hint: "zygote 注入完成後即停止追蹤 init，僅在 zygote 重啟時重新附加（實驗性）",
     plt_engine: "PLT Hook 引擎",
     plt_engine_hint: "ZN 模組的 PLT Hook 實現",
     app_exclude: "應用排除",
@@ -150,6 +156,7 @@ const I18N = {
     abi: "ABI",
     running: "运行中",
     tracing: "追踪中",
+    watching: "监视中",
     stopped: "已停止",
     exited: "已退出",
     injected: "已注入",
@@ -177,6 +184,8 @@ const I18N = {
     anonymous_memory_hint: "特化后隐藏模块的内存映射",
     custom_linker: "自定义链接器",
     custom_linker_hint: "不经过系统链接器加载模块（实验性）",
+    detach_init_after_inject: "注入后与 init 分离",
+    detach_init_after_inject_hint: "zygote 注入完成后即停止追踪 init，仅在 zygote 重启时重新附加（实验性）",
     plt_engine: "PLT Hook 引擎",
     plt_engine_hint: "ZN 模块的 PLT Hook 实现",
     app_exclude: "应用排除",
@@ -268,6 +277,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   $("custom-linker").addEventListener("change", (event) => {
     saveToggle(event.target, "custom_linker");
+  });
+  $("detach-init-after-inject").addEventListener("change", (event) => {
+    saveToggle(event.target, "detach_init_after_inject");
   });
   $("exclude-unmount").addEventListener("change", (event) => {
     saveToggle(event.target, "exclude_unmount");
@@ -786,6 +798,7 @@ async function refresh(showSuccessToast) {
       const config = parseProp(sections.config);
       $("anonymous-memory").checked = config.anonymous_memory === "1";
       $("custom-linker").checked = config.custom_linker === "1";
+      $("detach-init-after-inject").checked = config.detach_init_after_inject === "1";
       $("exclude-unmount").checked = config.exclude_unmount !== "0";
       currentPltEngine = ["yukiplt", "bytehook", "lsplt"].includes(config.plt_engine)
         ? config.plt_engine

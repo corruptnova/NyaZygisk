@@ -155,6 +155,19 @@ bool ZygoteAbiManager::attach_running(pid_t pid, const char* mode_flag, const ch
     return true;
 }
 
+std::vector<pid_t> ZygoteAbiManager::find_live_zygotes() const {
+    std::vector<pid_t> zygote_pids;
+    for (auto pid : find_processes_by_exe(program_path_)) {
+        // Parentage plus argv, exactly as rearm() and the spawn path: init's child whose
+        // cmdline says zygote. system_server shares the executable but is forked, not
+        // init's child, so get_ppid() != 1 drops it.
+        if (get_ppid(pid) == 1 && is_zygote_cmdline(pid)) {
+            zygote_pids.push_back(pid);
+        }
+    }
+    return zygote_pids;
+}
+
 RearmResult ZygoteAbiManager::rearm() {
     bool daemon_started = false;
     if (!ensure_daemon_created(&daemon_started)) {
@@ -184,15 +197,9 @@ RearmResult ZygoteAbiManager::rearm() {
     // comm cannot identify the zygote: it rewrites its cmdline, which is what pidof
     // matches, but never calls prctl(PR_SET_NAME), so it still reports "main".
     pid_t system_server_pid = -1;
-    std::vector<pid_t> zygote_pids;
+    std::vector<pid_t> zygote_pids = find_live_zygotes();
     for (auto pid : find_processes_by_exe(program_path_)) {
-        if (get_ppid(pid) == 1) {
-            if (is_zygote_cmdline(pid)) {
-                zygote_pids.push_back(pid);
-            } else {
-                LOGI("rearm: %s (pid %d) is not a zygote, skipping", program_path_.c_str(), pid);
-            }
-        } else if (get_comm(pid) == "system_server") {
+        if (get_ppid(pid) != 1 && get_comm(pid) == "system_server") {
             system_server_pid = pid;
         }
     }

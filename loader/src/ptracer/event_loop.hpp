@@ -39,6 +39,10 @@ public:
     void Stop();
     void Loop();
     bool RegisterHandler(EventHandler &handler, uint32_t events);
+    // Removes a handler registered earlier. The handler must still return, from GetFd(),
+    // the same descriptor it was added with -- epoll keys on the fd, so a caller that is
+    // about to close a dynamic fd (the zygote pidfd) must unregister it first, then close.
+    bool UnregisterHandler(EventHandler &handler);
 
 private:
     int epoll_fd_;

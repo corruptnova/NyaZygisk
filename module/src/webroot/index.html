@@ -107,6 +107,14 @@
           <input id="custom-linker" type="checkbox" role="switch">
           <span class="switch" aria-hidden="true"></span>
         </label>
+        <label class="toggle-row" for="detach-init-after-inject">
+          <span class="toggle-text">
+            <span class="strong" data-i18n="detach_init_after_inject">Detach from init after injection</span>
+            <span class="hint" data-i18n="detach_init_after_inject_hint">Stop tracing init once the zygote is injected; re-attach only when the zygote restarts (experimental)</span>
+          </span>
+          <input id="detach-init-after-inject" type="checkbox" role="switch">
+          <span class="switch" aria-hidden="true"></span>
+        </label>
         <div class="setting-row stacked">
           <span class="toggle-text">
             <span class="strong" id="plt-engine-label" data-i18n="plt_engine">PLT hook engine</span>

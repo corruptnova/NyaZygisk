@@ -4,6 +4,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "main.hpp"
 #include "types.hpp"
@@ -37,6 +38,12 @@ public:
     /// Live-attach to this ABI's zygote and to system_server if they are already running
     /// and not yet injected. Returns the immediate outcome without blocking the event loop.
     RearmResult rearm();
+
+    /// Returns the pids of this ABI's live zygotes: init's children whose executable is
+    /// program_path_ and whose cmdline identifies them as a zygote. system_server shares
+    /// the executable but is excluded, as in rearm(). Used by the monitor to pick a pid to
+    /// watch after injection, so the watch keys on the same identity the spawn path does.
+    std::vector<pid_t> find_live_zygotes() const;
 
     // Public methods for state modification
     const Status& get_status() const;
