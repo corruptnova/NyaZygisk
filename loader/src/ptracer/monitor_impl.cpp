@@ -380,8 +380,12 @@ void AppMonitor::notify_init_detached() {
 // behaviour -- init stays seized for the whole uptime -- is unchanged until a user asks
 // for the detach.
 bool AppMonitor::detach_init_after_inject_enabled() const {
-    extern const char *const kWorkDirectory;
-    std::string path = std::string(kWorkDirectory) + "/config.prop";
+    // config.prop sits in the work directory, the same base the monitor already builds
+    // prop_path_ and the control socket from. GetTmpPath() returns it here because
+    // init_monitor() seeds zygiskd::Init() with kWorkDirectory. Deriving the path this way
+    // keeps it in step with the WebUI and the injector, which both read
+    // <workdir>/config.prop.
+    std::string path = zygiskd::GetTmpPath() + "/config.prop";
     FILE *fp = fopen(path.c_str(), "re");
     if (fp == nullptr) return false;
 
