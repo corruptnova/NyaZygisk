@@ -117,7 +117,12 @@ public:
     void request_start();
     void request_stop(std::string reason);
     void request_exit();
-    RearmResult request_rearm();
+    // stop_on_failure controls what a Failed rearm does to the monitor. true (explicit ctl
+    // rearm, boot stages, hotinstall): a genuine failure tears down to STOPPED so it stays
+    // visible. false (automatic recovery after the watched zygote exits): init has already
+    // been re-seized, so stay on init and let the spawn path catch the next zygote rather
+    // than latch injection off until a reboot.
+    RearmResult request_rearm(bool stop_on_failure = true);
     void notify_init_detached();
 
     // Called when the daemon reports a zygote injected. When the opt-in

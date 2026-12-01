@@ -349,7 +349,7 @@ void AppMonitor::request_exit() {
     event_loop_.Stop();
 }
 
-RearmResult AppMonitor::request_rearm() {
+RearmResult AppMonitor::request_rearm(bool stop_on_failure) {
     LOGI("rearm requested");
 
     // A rearm asks for injection, so lift a stop the monitor put itself into after a
@@ -360,7 +360,21 @@ RearmResult AppMonitor::request_rearm() {
 
     auto result = zygote_.rearm();
     if (result == RearmResult::Failed) {
-        request_stop("rearm failed");
+        // request_start() above already re-seized init, so the monitor is on init no matter
+        // what rearm returned. For the automatic recovery after the watched zygote exits
+        // (on_watched_zygote_died, stop_on_failure=false), a Failed rearm is typically a
+        // lost race against a replacement zygote that is still coming up -- tearing down to
+        // STOPPED there would latch injection off until a reboot, which the durable WATCHING
+        // state now makes reachable on every zygote restart. Stay on init instead and let
+        // the spawn path catch and inject the next zygote. Explicit, boot and hotinstall
+        // rearms keep stopping, so a genuine daemon failure stays visible.
+        if (stop_on_failure) {
+            request_stop("rearm failed");
+        } else {
+            LOGW("rearm failed during watched-zygote recovery; staying on init to catch the "
+                 "next zygote");
+            update_status();
+        }
         return result;
     }
 
@@ -470,8 +484,11 @@ void AppMonitor::on_watched_zygote_died() {
 
     // request_rearm() lifts the detached state (re-seizing init if needed) and rescans for
     // an already-running replacement zygote. The fresh zygote init respawns is then caught
-    // either by the restored spawn path or by that rescan.
-    request_rearm();
+    // either by the restored spawn path or by that rescan. stop_on_failure=false: if the
+    // rescan loses the race against a still-starting replacement, keep the monitor on init
+    // (TRACING) so the spawn path still injects the next zygote, rather than tearing down to
+    // STOPPED and leaving injection dead until a reboot.
+    request_rearm(/*stop_on_failure=*/false);
 }
 
 // --- SocketHandler Method Implementations ---
