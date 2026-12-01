@@ -117,7 +117,7 @@ public:
     void request_start();
     void request_stop(std::string reason);
     void request_exit();
-    void request_rearm();
+    RearmResult request_rearm();
     void notify_init_detached();
 
     // Called when the daemon reports a zygote injected. When the opt-in
@@ -188,7 +188,7 @@ private:
     private:
         void handleChildEvent(int pid, int &status);
         void handleParentEvent(int pid, int &status);
-        void handleNewProcess(int pid);
+        void handleNewProcess(int pid, int status);
         void handleTracedProcess(int pid, int &status);
 
         // returns true if process was promoted/injected, false if it should be detached

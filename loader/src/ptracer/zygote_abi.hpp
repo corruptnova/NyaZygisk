@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "main.hpp"
 #include "types.hpp"
 
 // Forward declaration to break circular dependency
@@ -21,7 +22,7 @@ class AppMonitor;
 class ZygoteAbiManager {
 public:
     static constexpr int CRASH_LOOP_RETRY_COUNT = 5;
-    static constexpr int CRASH_LOOP_WINDOW_SECONDS = 30;
+    static constexpr int CRASH_LOOP_WINDOW_SECONDS = 60;
 
     ZygoteAbiManager(AppMonitor& monitor, bool is_64bit);
 
@@ -35,11 +36,8 @@ public:
     const char* prepare_aux_injection();
 
     /// Live-attach to this ABI's zygote and to system_server if they are already running
-    /// and not yet injected. Returns false when the daemon could not be made ready, which
-    /// is the only failure the caller can act on. A per-process attach happens in a
-    /// detached child, so its outcome is not reported back: the process is resumed
-    /// uninjected and the status file simply never shows it as injected.
-    bool rearm();
+    /// and not yet injected. Returns the immediate outcome without blocking the event loop.
+    RearmResult rearm();
 
     /// Returns the pids of this ABI's live zygotes: init's children whose executable is
     /// program_path_ and whose cmdline identifies them as a zygote. system_server shares
@@ -50,6 +48,7 @@ public:
     // Public methods for state modification
     const Status& get_status() const;
     void notify_injected();
+    void notify_system_server_started();
     void set_daemon_info(std::string_view info);
     void set_daemon_crashed(std::string_view error);
 
@@ -65,7 +64,7 @@ private:
     bool ensure_daemon_created(bool* started = nullptr);
 
     /// Fork off `tracer trace <pid> <mode_flag>` for one already-running process.
-    void attach_running(pid_t pid, const char* mode_flag, const char* what);
+    bool attach_running(pid_t pid, const char* mode_flag, const char* what);
 
     Status status_;
     StartCounter counter;

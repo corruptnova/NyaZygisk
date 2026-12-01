@@ -16,35 +16,6 @@
 
 namespace {
 
-/**
- * @brief Tests whether a running app_process is a zygote and not some other program that
- *        happens to run under the same interpreter.
- *
- * The executable and init parentage together are not enough. Anything launched from a
- * boot script that backgrounds itself is reparented to init, and a root framework's
- * daemon is typically app_process under a --nice-name of its own, which then looks exactly
- * like a zygote and gets the zygote hooks installed into it.
- *
- * argv settles it, in either of the two shapes a zygote has: init launches it with
- * --zygote on the command line, and it later overwrites argv[0] with "zygote64". comm is
- * no help, staying "main" through both.
- */
-bool is_zygote_cmdline(pid_t pid) {
-    auto argv = read_cmdline(pid);
-    if (argv.empty()) return false;
-
-    std::string_view name = argv.front();
-    if (auto slash = name.rfind('/'); slash != std::string_view::npos) {
-        name.remove_prefix(slash + 1);
-    }
-    if (name.starts_with("zygote")) return true;
-
-    for (const auto& arg : argv) {
-        if (arg == "--zygote") return true;
-    }
-    return false;
-}
-
 // The daemon frames its status strings with a length that counts the terminator, so the
 // payload carries a trailing NUL. Strip it here, where both senders converge, to keep the
 // status file plain text.
@@ -68,6 +39,9 @@ const Status& ZygoteAbiManager::get_status() const { return status_; }
 
 void ZygoteAbiManager::notify_injected() {
     status_.zygote_injected = true;
+}
+
+void ZygoteAbiManager::notify_system_server_started() {
     counter.count = 0;
 }
 
@@ -94,6 +68,10 @@ bool ZygoteAbiManager::is_in_crash_loop() {
 
 bool ZygoteAbiManager::ensure_daemon_created(bool* started) {
     if (started) *started = false;
+    if (status_.daemon_pid != -1 && kill(status_.daemon_pid, 0) == -1 && errno == ESRCH) {
+        status_.daemon_pid = -1;
+        status_.daemon_running = false;
+    }
     if (status_.daemon_pid == -1) {
         auto pid = fork();
         if (pid < 0) {
@@ -115,7 +93,7 @@ bool ZygoteAbiManager::ensure_daemon_created(bool* started) {
             execl(daemon_path_.c_str(), daemon_path_.c_str(), "--workdir",
                   zygiskd::GetTmpPath().c_str(), nullptr);
             PLOGE("exec daemon %s", daemon_path_.c_str());
-            exit(1);
+            _exit(1);
         }
         status_.supported = true;
         status_.daemon_pid = pid;
@@ -160,7 +138,7 @@ bool ZygoteAbiManager::handle_daemon_exit_if_match(int pid, int process_status) 
     return false;
 }
 
-void ZygoteAbiManager::attach_running(pid_t pid, const char* mode_flag, const char* what) {
+bool ZygoteAbiManager::attach_running(pid_t pid, const char* mode_flag, const char* what) {
     LOGI("rearm: attaching to running %s (pid %d)", what, pid);
     auto child = fork_dont_care();
     if (child == 0) {
@@ -172,7 +150,9 @@ void ZygoteAbiManager::attach_running(pid_t pid, const char* mode_flag, const ch
         _exit(1);
     } else if (child == -1) {
         PLOGE("fork injector for %s", what);
+        return false;
     }
+    return true;
 }
 
 std::vector<pid_t> ZygoteAbiManager::find_live_zygotes() const {
@@ -188,11 +168,11 @@ std::vector<pid_t> ZygoteAbiManager::find_live_zygotes() const {
     return zygote_pids;
 }
 
-bool ZygoteAbiManager::rearm() {
+RearmResult ZygoteAbiManager::rearm() {
     bool daemon_started = false;
     if (!ensure_daemon_created(&daemon_started)) {
         LOGE("rearm: daemon%s is not running", abi_name_);
-        return false;
+        return RearmResult::Failed;
     }
 
     // A daemon that outlived a module refresh still holds the previous snapshot, so have it
@@ -228,7 +208,7 @@ bool ZygoteAbiManager::rearm() {
         // A normal boot reaches this on every post-mount, long before zygote exists. The
         // monitor is already seized on init and will catch it the usual way.
         LOGI("rearm: no running zygote for %s, nothing to attach", program_path_.c_str());
-        return true;
+        return RearmResult::NoZygote;
     }
 
     status_.supported = true;
@@ -237,13 +217,16 @@ bool ZygoteAbiManager::rearm() {
     // happens in a specialized child -- so its presence is a reliable injected marker here
     // and makes a repeated rearm a no-op.
     bool any_zygote_was_bare = false;
+    bool any_attach_launched = false;
     for (auto pid : zygote_pids) {
         if (has_library_mapped(pid, "libzygisk.so")) {
             LOGI("rearm: zygote (pid %d) is already injected, skipping", pid);
             status_.zygote_injected = true;
         } else {
             any_zygote_was_bare = true;
-            attach_running(pid, "--standalone", "zygote");
+            if (attach_running(pid, "--standalone", "zygote")) {
+                any_attach_launched = true;
+            }
         }
     }
 
@@ -267,5 +250,8 @@ bool ZygoteAbiManager::rearm() {
     }
 
     monitor_.update_status();
-    return true;
+    if (!any_zygote_was_bare) {
+        return RearmResult::AlreadyHooked;
+    }
+    return any_attach_launched ? RearmResult::Injecting : RearmResult::Failed;
 }

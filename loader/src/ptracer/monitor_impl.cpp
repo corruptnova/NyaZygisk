@@ -2,6 +2,7 @@
 #include <linux/eventpoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -65,7 +66,9 @@ void AppMonitor::write_abi_status_section(std::string &status_text, const Status
         status_text += "\ndaemon_";
         status_text += abi_name;
         status_text += "_status=";
-        if (daemon_status.daemon_running) {
+        if (tracing_state_ == EXITING) {
+            status_text += "exited";
+        } else if (daemon_status.daemon_running) {
             status_text += "running";
             if (!daemon_status.daemon_info.empty()) {
                 status_text += "\n";
@@ -338,13 +341,15 @@ void AppMonitor::request_stop(std::string reason) {
 
 void AppMonitor::request_exit() {
     LOGI("prepare for exit ...");
+    std::string sock_path = zygiskd::GetTmpPath() + "/" + AppMonitor::SOCKET_NAME;
+    unlink(sock_path.c_str());
     tracing_state_ = EXITING;
     monitor_stop_reason_ = "user requested";
     update_status();
     event_loop_.Stop();
 }
 
-void AppMonitor::request_rearm() {
+RearmResult AppMonitor::request_rearm() {
     LOGI("rearm requested");
 
     // A rearm asks for injection, so lift a stop the monitor put itself into after a
@@ -353,12 +358,14 @@ void AppMonitor::request_rearm() {
         request_start();
     }
 
-    if (!zygote_.rearm()) {
+    auto result = zygote_.rearm();
+    if (result == RearmResult::Failed) {
         request_stop("rearm failed");
-        return;
+        return result;
     }
 
     update_status();
+    return result;
 }
 
 void AppMonitor::notify_init_detached() {
@@ -470,7 +477,12 @@ bool AppMonitor::SocketHandler::Init() {
         .sun_family = AF_UNIX,
         .sun_path = {0},
     };
-    sprintf(addr.sun_path, "%s/%s", zygiskd::GetTmpPath().c_str(), AppMonitor::SOCKET_NAME);
+    int path_len = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/%s",
+                            zygiskd::GetTmpPath().c_str(), AppMonitor::SOCKET_NAME);
+    if (path_len < 0 || static_cast<size_t>(path_len) >= sizeof(addr.sun_path)) {
+        LOGE("control socket path too long");
+        return false;
+    }
     socklen_t socklen = sizeof(sa_family_t) + strlen(addr.sun_path);
     // A filesystem socket outlives the process that bound it, and the work directory
     // outlives a root session, so the name can still be held by a monitor that is gone.
@@ -483,30 +495,36 @@ bool AppMonitor::SocketHandler::Init() {
         PLOGE("bind socket");
         return false;
     }
+    if (chmod(addr.sun_path, 0600) == -1) {
+        PLOGE("chmod control socket %s", addr.sun_path);
+    }
     return true;
 }
 
 void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, uint32_t) {
+    constexpr int kMaxPayloadLen = 65536;
     for (;;) {
         buf_.resize(sizeof(MsgHead));
         MsgHead &msg_header = *reinterpret_cast<MsgHead *>(buf_.data());
         ssize_t nread = recv(sock_fd_, &msg_header, sizeof(MsgHead), MSG_PEEK | MSG_TRUNC);
         if (nread == -1) {
-            if (errno == EAGAIN) break;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             PLOGE("SocketHandler: recv(peek)");
-            continue;
+            break;
         }
-        ssize_t real_size;
+        size_t real_size = 0;
         // Only these two carry a payload; every other command is the bare enum value.
         if (msg_header.cmd == Command::DAEMON_SET_INFO ||
             msg_header.cmd == Command::DAEMON_SET_ERROR_INFO) {
-            if (static_cast<size_t>(nread) < sizeof(MsgHead)) {
-                LOGE("SocketHandler: received incomplete header for cmd %d, size %zd",
-                     msg_header.cmd, nread);
+            if (static_cast<size_t>(nread) < sizeof(MsgHead) ||
+                msg_header.length < 0 || msg_header.length > kMaxPayloadLen) {
+                LOGE("SocketHandler: invalid header for cmd %d, size %zd, length %d",
+                     msg_header.cmd, nread, msg_header.length);
                 recv(sock_fd_, buf_.data(), buf_.size(), 0);
                 continue;
             }
-            real_size = sizeof(MsgHead) + msg_header.length;
+            real_size = sizeof(MsgHead) + static_cast<size_t>(msg_header.length);
         } else {
             if (static_cast<size_t>(nread) != sizeof(Command)) {
                 LOGE("SocketHandler: received invalid size for cmd %d, size %zd", msg_header.cmd,
@@ -518,13 +536,18 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         }
         buf_.resize(real_size);
         MsgHead &full_msg = *reinterpret_cast<MsgHead *>(buf_.data());
-        nread = recv(sock_fd_, &full_msg, real_size, 0);
+        struct sockaddr_un peer{};
+        socklen_t peer_len = sizeof(peer);
+        nread = recvfrom(sock_fd_, &full_msg, real_size, 0,
+                         reinterpret_cast<struct sockaddr *>(&peer), &peer_len);
         if (nread == -1) {
-            PLOGE("recv(read)");
-            continue;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            PLOGE("recvfrom(read)");
+            break;
         }
-        if (nread != real_size) {
-            LOGE("SocketHandler: expected %zd bytes, but received %zd", real_size, nread);
+        if (static_cast<size_t>(nread) != real_size) {
+            LOGE("SocketHandler: expected %zu bytes, but received %zd", real_size, nread);
             continue;
         }
 
@@ -538,9 +561,18 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         case EXIT:
             monitor_.request_exit();
             break;
-        case REARM:
-            monitor_.request_rearm();
+        case REARM: {
+            auto res = monitor_.request_rearm();
+            if (peer_len > sizeof(sa_family_t)) {
+                auto reply = static_cast<uint8_t>(res);
+                if (sendto(sock_fd_, &reply, sizeof(reply), MSG_DONTWAIT,
+                           reinterpret_cast<const struct sockaddr *>(&peer), peer_len) == -1) {
+                    LOGW("SocketHandler: sendto rearm reply failed: %s (%d)", strerror(errno),
+                         errno);
+                }
+            }
             break;
+        }
         case ZYGOTE_INJECTED:
             monitor_.get_abi_manager().notify_injected();
             monitor_.update_status();
@@ -563,7 +595,8 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
             break;
         }
         case SYSTEM_SERVER_STARTED:
-            LOGV("system server started, module.prop updated");
+            monitor_.get_abi_manager().notify_system_server_started();
+            LOGV("system server started, crash-loop counter cleared");
             break;
         }
     }
@@ -638,7 +671,20 @@ bool AppMonitor::SigChldHandler::Init() {
     }
     // Only one process may trace init, so this is also what settles a race between two
     // monitors starting at once: the one that loses cannot do its job and says so.
-    if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == -1) {
+    // Retry briefly on EPERM in case the previous monitor just unlinked its socket on the
+    // way out and the kernel is still finishing exit_ptrace() in do_exit().
+    bool seized = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == 0) {
+            seized = true;
+            break;
+        }
+        if (errno != EPERM) {
+            break;
+        }
+        usleep(25 * 1000);
+    }
+    if (!seized) {
         PLOGE("seize init");
         return false;
     }
@@ -695,9 +741,10 @@ void AppMonitor::SigChldHandler::HandleEvent(EventLoop &, uint32_t) {
         struct signalfd_siginfo fdsi;
         ssize_t s = read(signal_fd_, &fdsi, sizeof(fdsi));
         if (s == -1) {
-            if (errno == EAGAIN) break;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             PLOGE("read signalfd");
-            continue;
+            break;
         }
         if (s != sizeof(fdsi) || fdsi.ssi_signo != SIGCHLD) {
             continue;
@@ -742,7 +789,7 @@ void AppMonitor::SigChldHandler::handleChildEvent(int pid, int &status) {
     if (process_.count(pid)) {
         handleTracedProcess(pid, status);
     } else {
-        handleNewProcess(pid);
+        handleNewProcess(pid, status);
     }
 }
 
@@ -814,7 +861,12 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
 /**
  * @brief Registers and prepares a newly discovered process for execve tracking.
  */
-void AppMonitor::SigChldHandler::handleNewProcess(int pid) {
+void AppMonitor::SigChldHandler::handleNewProcess(int pid, int status) {
+    if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        LOGV("ignoring already-exited unknown process %d (%s)", pid, parse_status(status).c_str());
+        return;
+    }
+
     LOGV("new process %d discovered and attached", pid);
     process_.emplace(pid);
 
@@ -823,8 +875,15 @@ void AppMonitor::SigChldHandler::handleNewProcess(int pid) {
         PLOGE("set PTRACE_O_TRACEEXEC on new process %d", pid);
     }
 
-    // Always resume the process.
-    ptrace(PTRACE_CONT, pid, 0, 0);
+    // Forward any non-stop signal that arrived right after fork.
+    int resume_sig = 0;
+    if (WIFSTOPPED(status) && WPTEVENT(status) == 0) {
+        int sig = WSTOPSIG(status);
+        if (sig != SIGSTOP && sig != SIGTRAP) {
+            resume_sig = sig;
+        }
+    }
+    ptrace(PTRACE_CONT, pid, 0, resume_sig);
 }
 
 /**
@@ -850,6 +909,14 @@ void AppMonitor::SigChldHandler::handleTracedProcess(int pid, int &status) {
         }
 
         ptrace(PTRACE_CONT, pid, 0, 0);
+        keep_attached = true;
+    }
+    // A regular signal arrived before execve() completed: forward it and keep waiting for execve().
+    else if (WIFSTOPPED(status) && WPTEVENT(status) == 0) {
+        int sig = WSTOPSIG(status);
+        int forward_sig = (sig == SIGSTOP || sig == SIGTRAP) ? 0 : sig;
+        LOGV("forwarding pre-exec signal %s (%d) to traced process %d", sigabbrev_np(sig), sig, pid);
+        ptrace(PTRACE_CONT, pid, 0, forward_sig);
         keep_attached = true;
     }
     // Unexpected state during the pre-exec phase.
@@ -915,7 +982,8 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
             clean_prog.resize(clean_prog.size() - 10);
         }
 
-        bool is_zygote = (clean_prog == monitor_.get_abi_manager().program_path_);
+        bool is_zygote =
+            (clean_prog == monitor_.get_abi_manager().program_path_) && is_zygote_cmdline(pid);
 #if defined(__LP64__)
         bool is_hyos_spawner = (clean_prog == "/system_ext/bin/hyos_spawner" ||
                                 clean_prog.ends_with("/hyos_spawner"));
@@ -951,7 +1019,24 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
         // Force the process into a standard SIGSTOP state.
         kill(pid, SIGSTOP);
         ptrace(PTRACE_CONT, pid, 0, 0);
-        waitpid(pid, &status, __WALL);
+        for (;;) {
+            while (waitpid(pid, &status, __WALL) == -1 && errno == EINTR) {}
+            if (stopped_with(status, SIGSTOP, 0)) {
+                break;
+            }
+            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                break;
+            }
+            if (WIFSTOPPED(status)) {
+                int sig = (WPTEVENT(status) == 0) ? WSTOPSIG(status) : 0;
+                if (sig == SIGSTOP || sig == SIGTRAP) sig = 0;
+                LOGV("forwarding intermediate stop %s while halting target %d",
+                     parse_status(status).c_str(), pid);
+                ptrace(PTRACE_CONT, pid, 0, sig);
+                continue;
+            }
+            break;
+        }
 
         if (stopped_with(status, SIGSTOP, 0)) {
             LOGV("target %d halted, detaching monitor to allow injector seize", pid);
