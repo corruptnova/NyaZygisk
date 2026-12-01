@@ -364,6 +364,20 @@ RearmResult AppMonitor::request_rearm() {
         return result;
     }
 
+    // request_start() above re-seized init if we had been detached. When the rearm found
+    // the zygote already injected, no fresh ZYGOTE_INJECTED is emitted, so the normal
+    // post-injection detach path (on the ZYGOTE_INJECTED message) never runs and the
+    // monitor would sit on init for the rest of the uptime. This is what defeats
+    // detach_init_after_inject on a real boot: the service / post-mount safety-net rearm
+    // lands just after the auto-detach, flips WATCHING back to TRACING, and -- because the
+    // zygote is already hooked -- nothing re-detaches. Re-apply the detach decision here so
+    // an AlreadyHooked rearm converges back to WATCHING. on_zygote_injected() is a no-op
+    // when the flag is off or no live zygote is found. An Injecting result still drives the
+    // detach from its own ZYGOTE_INJECTED, and NoZygote leaves nothing to detach from.
+    if (result == RearmResult::AlreadyHooked) {
+        on_zygote_injected();
+    }
+
     update_status();
     return result;
 }
