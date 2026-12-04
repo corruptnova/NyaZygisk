@@ -29,9 +29,7 @@ void EventLoop::Stop() { running = false; }
 
 void EventLoop::Loop() {
     running = true;
-    // Socket handler, SIGCHLD handler, and -- while a zygote is being watched after
-    // injection -- the zygote pidfd handler.
-    constexpr auto MAX_EVENTS = 3;
+    constexpr auto MAX_EVENTS = 2;
     struct epoll_event events[MAX_EVENTS];
 
     while (running) {
@@ -58,14 +56,6 @@ bool EventLoop::RegisterHandler(EventHandler &handler, uint32_t events) {
     ev.data.ptr = &handler;
     if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, handler.GetFd(), &ev) == -1) {
         PLOGE("add event handler");
-        return false;
-    }
-    return true;
-}
-
-bool EventLoop::UnregisterHandler(EventHandler &handler) {
-    if (epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, handler.GetFd(), nullptr) == -1) {
-        PLOGE("remove event handler");
         return false;
     }
     return true;
