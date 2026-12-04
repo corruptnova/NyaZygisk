@@ -3,7 +3,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,15 +18,32 @@
 #include "monitor.hpp"
 #include "utils.hpp"
 
-// pidfd_open(2) landed in Linux 5.3. bionic only wrapped it from API 31, so go through the
-// raw syscall to also cover older platforms the module still supports; on a kernel without
-// it the call returns -1/ENOSYS and the watcher simply declines to arm.
-#ifndef __NR_pidfd_open
-#define __NR_pidfd_open 434
-#endif
-static int sys_pidfd_open(pid_t pid, unsigned int flags) {
-    return static_cast<int>(syscall(__NR_pidfd_open, pid, flags));
+namespace {
+
+constexpr const char *kDetachedAfterBootReason = "detached after boot";
+constexpr int kHyosSpawnerWaitSeconds = 30;
+
+bool is_detach_init_enabled() {
+    const auto cfg_path = zygiskd::GetTmpPath() + "/config.prop";
+    auto cfg_file = xopen_file(cfg_path.c_str(), "r");
+    if (cfg_file == nullptr) return false;
+    bool enabled = false;
+    file_readline(false, cfg_file.get(), [&](std::string_view line_view) -> bool {
+        while (!line_view.empty() &&
+               (line_view.back() == '\r' || line_view.back() == '\n' || line_view.back() == ' ' ||
+                line_view.back() == '\t')) {
+            line_view.remove_suffix(1);
+        }
+        if (line_view == "detach_init_after_boot=1") {
+            enabled = true;
+            return false;
+        }
+        return true;
+    });
+    return enabled;
 }
+
+}  // namespace
 
 // --- AppMonitor Method Implementations ---
 
@@ -34,13 +51,19 @@ AppMonitor::AppMonitor()
     : event_loop_(),
       socket_handler_(*this),
       ptrace_handler_(*this),
-      zygote_watcher_(*this),
+      detach_timer_(*this),
 #if defined(__LP64__)
       zygote_(*this, true),
 #else
       zygote_(*this, false),
 #endif
       tracing_state_(TRACING) {
+#if defined(__LP64__)
+    hyos_spawner_present_ = access("/system_ext/bin/hyos_spawner", X_OK) == 0;
+    if (hyos_spawner_present_ && !find_processes_by_exe("/system_ext/bin/hyos_spawner").empty()) {
+        hyos_spawner_ready_ = true;
+    }
+#endif
 }
 
 ZygoteAbiManager &AppMonitor::get_abi_manager() { return zygote_; }
@@ -49,15 +72,45 @@ TracingState AppMonitor::get_tracing_state() const { return tracing_state_; }
 
 void AppMonitor::set_tracing_state(TracingState state) { tracing_state_ = state; }
 
+bool AppMonitor::is_intentionally_detached() const {
+    return (tracing_state_ == STOPPING || tracing_state_ == STOPPED) &&
+           monitor_stop_reason_ == kDetachedAfterBootReason;
+}
+
+void AppMonitor::mark_system_server_started() { system_server_started_ = true; }
+
+void AppMonitor::mark_hyos_spawner_ready() {
+    hyos_spawner_ready_ = true;
+    detach_timer_.Disarm();
+}
+
+void AppMonitor::reset_boot_milestones() {
+    system_server_started_ = false;
+    detach_timer_.Disarm();
+}
+
+void AppMonitor::try_auto_detach_init() {
+    if (tracing_state_ != TRACING || !is_detach_init_enabled()) return;
+    if (!zygote_.get_status().zygote_injected || !system_server_started_) return;
+#if defined(__LP64__)
+    if (hyos_spawner_present_ && !hyos_spawner_ready_) {
+        LOGI("detach_init_after_boot: waiting for hyos_spawner before detaching PID 1");
+        detach_timer_.Arm(kHyosSpawnerWaitSeconds);
+        return;
+    }
+#endif
+    detach_timer_.Disarm();
+    LOGI("detach_init_after_boot enabled: detaching ptrace from PID 1");
+    request_stop(kDetachedAfterBootReason);
+}
+
 void AppMonitor::write_abi_status_section(std::string &status_text, const Status &daemon_status) {
     auto abi_name = this->zygote_.abi_name_;
     if (daemon_status.supported) {
         status_text += "zygote_";
         status_text += abi_name;
         status_text += "_status=";
-        // TRACING and WATCHING are both live: in WATCHING injection already succeeded and
-        // the monitor is merely off init, waiting for the zygote to restart.
-        if (tracing_state_ != TRACING && tracing_state_ != WATCHING)
+        if (tracing_state_ != TRACING && !is_intentionally_detached())
             status_text += "unknown";
         else if (daemon_status.zygote_injected)
             status_text += "injected";
@@ -89,8 +142,12 @@ void AppMonitor::write_abi_status_section(std::string &status_text, const Status
 void AppMonitor::update_status() {
     const auto &d_status = zygote_.get_status();
 
-    const char *monitor_icon =
-        (tracing_state_ == TRACING || tracing_state_ == WATCHING) ? "OK" : "NO";
+    const char *monitor_icon = "NO";
+    if (tracing_state_ == TRACING) {
+        monitor_icon = "OK";
+    } else if (is_intentionally_detached()) {
+        monitor_icon = "Detached";
+    }
     bool abi_ok = d_status.supported && d_status.daemon_running && d_status.zygote_injected;
     const char *abi_icon = abi_ok ? "OK" : "NO";
 
@@ -130,23 +187,16 @@ void AppMonitor::update_status() {
     case TRACING:
         installed_status += "tracing";
         break;
-    case WATCHING:
-        // Detached from init after injection, watching the zygote. Injection is active.
-        installed_status += "watching";
-        break;
     case STOPPING:
         [[fallthrough]];
     case STOPPED:
-        installed_status += "stopped";
+        installed_status += is_intentionally_detached() ? "detached" : "stopped";
         break;
     case EXITING:
         installed_status += "exited";
         break;
     }
-    // A stop reason belongs only to a genuine stop, not to WATCHING, which is a healthy
-    // post-injection state.
-    if (tracing_state_ != TRACING && tracing_state_ != WATCHING &&
-        !monitor_stop_reason_.empty()) {
+    if (tracing_state_ != TRACING && !monitor_stop_reason_.empty()) {
         installed_status += "\nmonitor_stop_reason=";
         installed_status += monitor_stop_reason_;
     }
@@ -295,52 +345,39 @@ void AppMonitor::run() {
         return;
     }
     event_loop_.RegisterHandler(socket_handler_, EPOLLIN | EPOLLET);
+    if (detach_timer_.Init()) {
+        event_loop_.RegisterHandler(detach_timer_, EPOLLIN | EPOLLET);
+    }
     event_loop_.Loop();
 }
 
 void AppMonitor::request_start() {
-    if (tracing_state_ == STOPPING)
+    if (tracing_state_ == STOPPING) {
         tracing_state_ = TRACING;
-    else if (tracing_state_ == STOPPED || tracing_state_ == WATCHING) {
-        // WATCHING is also detached from init, so it re-seizes like STOPPED does. Drop the
-        // pidfd watch first: we are going back to catching the zygote through init.
-        if (tracing_state_ == WATCHING) {
-            zygote_watcher_.Disarm(event_loop_);
-            auto_detached_ = false;
-        }
-        if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == -1) {
-            PLOGE("re-seize init");
-        }
+        monitor_stop_reason_.clear();
+    } else if (tracing_state_ == STOPPED) {
+        ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK);
         LOGI("start tracing init");
         tracing_state_ = TRACING;
+        monitor_stop_reason_.clear();
     }
     update_status();
 }
 
 void AppMonitor::request_stop(std::string reason) {
-    // From WATCHING the monitor is already off init, so there is nothing to interrupt and
-    // detach: just drop the pidfd watch and record the stop. Without this, a `ctl stop`
-    // while watching would be silently ignored and leave the watch armed.
-    if (tracing_state_ == WATCHING) {
-        LOGI("stop requested while watching zygote; dropping watch");
-        zygote_watcher_.Disarm(event_loop_);
-        auto_detached_ = false;
-        tracing_state_ = STOPPED;
-        monitor_stop_reason_ = std::move(reason);
-        update_status();
-        return;
-    }
+    detach_timer_.Disarm();
     if (tracing_state_ == TRACING) {
         LOGI("stop tracing requested");
         tracing_state_ = STOPPING;
         monitor_stop_reason_ = std::move(reason);
-        ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+        ptrace_handler_.InterruptAll();
         update_status();
     }
 }
 
 void AppMonitor::request_exit() {
     LOGI("prepare for exit ...");
+    detach_timer_.Disarm();
     std::string sock_path = zygiskd::GetTmpPath() + "/" + AppMonitor::SOCKET_NAME;
     unlink(sock_path.c_str());
     tracing_state_ = EXITING;
@@ -353,15 +390,28 @@ RearmResult AppMonitor::request_rearm() {
     LOGI("rearm requested");
 
     // A rearm asks for injection, so lift a stop the monitor put itself into after a
-    // crash loop or a daemon that died with the previous root session.
-    if (tracing_state_ != TRACING) {
+    // crash loop or a daemon that died with the previous root session. Keep an intentional
+    // post-boot detach undisturbed unless live attachment is actually needed.
+    const bool keep_detached = is_intentionally_detached();
+    if (tracing_state_ != TRACING && !keep_detached) {
         request_start();
     }
 
-    auto result = zygote_.rearm();
+    bool system_server_running = false;
+    auto result = zygote_.rearm(&system_server_running);
     if (result == RearmResult::Failed) {
         request_stop("rearm failed");
         return result;
+    }
+
+    // Only treat AlreadyHooked as ready for post-boot detach when system_server is
+    // actually running (e.g. hotinstall / late-load on an already-booted system). During
+    // boot, service.sh runs rearm before system_server and hyos_spawner start; detaching
+    // here would release PID 1 before init spawns hyos_spawner on HyperOS.
+    if (result == RearmResult::AlreadyHooked && system_server_running &&
+        is_detach_init_enabled()) {
+        system_server_started_ = true;
+        try_auto_detach_init();
     }
 
     update_status();
@@ -369,95 +419,57 @@ RearmResult AppMonitor::request_rearm() {
 }
 
 void AppMonitor::notify_init_detached() {
-    if (auto_detached_ && zygote_watcher_.is_armed()) {
-        // Detach was the automatic post-injection one and the pidfd watch is live: park in
-        // WATCHING. The watcher will re-seize init when the zygote exits.
-        tracing_state_ = WATCHING;
-        LOGI("detached from init after injection; watching zygote %d",
-             zygote_watcher_.armed_pid());
+    tracing_state_ = STOPPED;
+    LOGI("stop tracing init");
+    update_status();
+}
+
+// --- DetachTimerHandler Method Implementations ---
+
+int AppMonitor::DetachTimerHandler::GetFd() { return timer_fd_; }
+
+AppMonitor::DetachTimerHandler::~DetachTimerHandler() {
+    if (timer_fd_ >= 0) {
+        close(timer_fd_);
+    }
+}
+
+bool AppMonitor::DetachTimerHandler::Init() {
+    timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (timer_fd_ < 0) {
+        PLOGE("create detach timerfd");
+        return false;
+    }
+    return true;
+}
+
+void AppMonitor::DetachTimerHandler::Arm(int seconds) {
+    if (timer_fd_ < 0 || armed_) return;
+    struct itimerspec its{};
+    its.it_value.tv_sec = seconds;
+    if (timerfd_settime(timer_fd_, 0, &its, nullptr) == 0) {
+        armed_ = true;
     } else {
-        tracing_state_ = STOPPED;
-        LOGI("stop tracing init");
+        PLOGE("arm detach timerfd");
     }
 }
 
-// Opt-in, read fresh each time like the injector's own config flags so a WebUI toggle
-// takes effect at the next injection rather than only after a reboot. A missing
-// config.prop (fresh install) or a config without the key leaves it off, so the default
-// behaviour -- init stays seized for the whole uptime -- is unchanged until a user asks
-// for the detach.
-bool AppMonitor::detach_init_after_inject_enabled() const {
-    // config.prop sits in the work directory, the same base the monitor already builds
-    // prop_path_ and the control socket from. GetTmpPath() returns it here because
-    // init_monitor() seeds zygiskd::Init() with kWorkDirectory. Deriving the path this way
-    // keeps it in step with the WebUI and the injector, which both read
-    // <workdir>/config.prop.
-    std::string path = zygiskd::GetTmpPath() + "/config.prop";
-    FILE *fp = fopen(path.c_str(), "re");
-    if (fp == nullptr) return false;
-
-    bool enabled = false;
-    char line[128];
-    while (fgets(line, sizeof(line), fp) != nullptr) {
-        char *end = line + strlen(line);
-        while (end > line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' ||
-                              end[-1] == '\t')) {
-            *--end = '\0';
-        }
-        if (strcmp(line, "detach_init_after_inject=1") == 0) {
-            enabled = true;
-            break;
-        }
-    }
-    fclose(fp);
-    return enabled;
+void AppMonitor::DetachTimerHandler::Disarm() {
+    if (timer_fd_ < 0 || !armed_) return;
+    struct itimerspec its{};
+    timerfd_settime(timer_fd_, 0, &its, nullptr);
+    armed_ = false;
 }
 
-void AppMonitor::on_zygote_injected() {
-    // Only act from a live tracing state: if the monitor is stopping, stopped, already
-    // watching, or exiting, leave it alone.
-    if (tracing_state_ != TRACING) return;
-    if (!detach_init_after_inject_enabled()) return;
-
-    // Pick a zygote to watch. The notification carries no pid, so scan for init's zygote
-    // child of this ABI -- the same identity the spawn path injects.
-    auto zygotes = zygote_.find_live_zygotes();
-    if (zygotes.empty()) {
-        LOGW("detach-after-inject: no live zygote found to watch, staying on init");
-        return;
-    }
-    pid_t zygote_pid = zygotes.front();
-
-    // Arm the pidfd watch while still seized on init. If this fails -- an old kernel
-    // without pidfd_open, or the zygote already gone -- do not detach: staying on init is
-    // the safe, original behaviour, and a zygote that just died will be caught by the
-    // normal path.
-    if (!zygote_watcher_.Arm(event_loop_, zygote_pid)) {
-        LOGW("detach-after-inject: could not watch zygote %d, staying on init", zygote_pid);
-        return;
-    }
-
-    // Now detach from init through the proven stop path. auto_detached_ steers
-    // notify_init_detached() into WATCHING rather than STOPPED once init actually stops.
-    auto_detached_ = true;
-    LOGI("detach-after-inject: zygote %d injected, detaching from init", zygote_pid);
-    request_stop("init detached after injection");
-}
-
-void AppMonitor::on_watched_zygote_died() {
-    LOGI("watched zygote %d exited; re-seizing init and rescanning",
-         zygote_watcher_.armed_pid());
-    // Disarm first and unconditionally. The pidfd is level-triggered and an exited process
-    // stays readable, so leaving it registered would re-enter this handler on every loop
-    // pass. It also covers the rare case where the death arrives mid-STOPPING, where
-    // request_start() takes the STOPPING->TRACING branch that does not itself disarm.
-    zygote_watcher_.Disarm(event_loop_);
-    auto_detached_ = false;
-
-    // request_rearm() lifts the detached state (re-seizing init if needed) and rescans for
-    // an already-running replacement zygote. The fresh zygote init respawns is then caught
-    // either by the restored spawn path or by that rescan.
-    request_rearm();
+void AppMonitor::DetachTimerHandler::HandleEvent(EventLoop &, uint32_t) {
+    uint64_t expirations = 0;
+    while (read(timer_fd_, &expirations, sizeof(expirations)) == sizeof(expirations)) {}
+    if (!armed_) return;
+    armed_ = false;
+    LOGW("detach_init_after_boot: hyos_spawner did not start within %ds, detaching PID 1 anyway",
+         kHyosSpawnerWaitSeconds);
+    monitor_.mark_hyos_spawner_ready();
+    monitor_.try_auto_detach_init();
 }
 
 // --- SocketHandler Method Implementations ---
@@ -558,6 +570,9 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         case STOP:
             monitor_.request_stop("user requested");
             break;
+        case DETACH:
+            monitor_.request_stop(kDetachedAfterBootReason);
+            break;
         case EXIT:
             monitor_.request_exit();
             break;
@@ -576,9 +591,7 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         case ZYGOTE_INJECTED:
             monitor_.get_abi_manager().notify_injected();
             monitor_.update_status();
-            // After the status reflects the injection, optionally detach from init and
-            // start watching the zygote (opt-in via config.prop).
-            monitor_.on_zygote_injected();
+            monitor_.try_auto_detach_init();
             break;
         case DAEMON_SET_INFO: {
             size_t info_len = static_cast<size_t>(full_msg.length);
@@ -596,57 +609,12 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         }
         case SYSTEM_SERVER_STARTED:
             monitor_.get_abi_manager().notify_system_server_started();
+            monitor_.mark_system_server_started();
             LOGV("system server started, crash-loop counter cleared");
+            monitor_.try_auto_detach_init();
             break;
         }
     }
-}
-
-// --- ZygoteWatcher Method Implementations ---
-
-int AppMonitor::ZygoteWatcher::GetFd() { return pidfd_; }
-
-AppMonitor::ZygoteWatcher::~ZygoteWatcher() {
-    if (pidfd_ >= 0) close(pidfd_);
-}
-
-bool AppMonitor::ZygoteWatcher::Arm(EventLoop &loop, pid_t zygote_pid) {
-    if (pidfd_ >= 0) Disarm(loop);
-
-    int fd = sys_pidfd_open(zygote_pid, 0);
-    if (fd < 0) {
-        // ENOSYS: kernel too old for pidfd_open -- caller stays on init. ESRCH: the zygote
-        // is already gone -- caller stays on init and the normal path catches the respawn.
-        PLOGE("pidfd_open on zygote %d", zygote_pid);
-        return false;
-    }
-
-    pidfd_ = fd;
-    armed_pid_ = zygote_pid;
-    // A pidfd becomes readable when the process exits, so a level-triggered EPOLLIN is all
-    // that is needed; there is no partial read to drain.
-    if (!loop.RegisterHandler(*this, EPOLLIN)) {
-        LOGE("failed to register zygote pidfd watcher");
-        close(pidfd_);
-        pidfd_ = -1;
-        armed_pid_ = -1;
-        return false;
-    }
-    return true;
-}
-
-void AppMonitor::ZygoteWatcher::Disarm(EventLoop &loop) {
-    if (pidfd_ < 0) return;
-    loop.UnregisterHandler(*this);
-    close(pidfd_);
-    pidfd_ = -1;
-    armed_pid_ = -1;
-}
-
-void AppMonitor::ZygoteWatcher::HandleEvent(EventLoop &, uint32_t) {
-    // The pidfd signalled: the watched zygote has exited. Hand back to the monitor, which
-    // disarms this watcher (via request_rearm -> request_start) and re-seizes init.
-    monitor_.on_watched_zygote_died();
 }
 
 // --- SigChldHandler Method Implementations ---
@@ -654,6 +622,16 @@ void AppMonitor::ZygoteWatcher::HandleEvent(EventLoop &, uint32_t) {
 int AppMonitor::SigChldHandler::GetFd() { return signal_fd_; }
 AppMonitor::SigChldHandler::~SigChldHandler() {
     if (signal_fd_ >= 0) close(signal_fd_);
+}
+
+void AppMonitor::SigChldHandler::InterruptAll() {
+    ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+    for (pid_t stub_pid : stub_processes_) {
+        ptrace(PTRACE_INTERRUPT, stub_pid, 0, 0);
+    }
+    for (pid_t cand_pid : process_) {
+        ptrace(PTRACE_INTERRUPT, cand_pid, 0, 0);
+    }
 }
 
 bool AppMonitor::SigChldHandler::Init() {
@@ -754,10 +732,7 @@ void AppMonitor::SigChldHandler::HandleEvent(EventLoop &, uint32_t) {
         while ((pid = waitpid(-1, &status_, __WALL | WNOHANG)) > 0) {
             handleChildEvent(pid, status_);
         }
-        // WATCHING, like STOPPED, is detached from init, so an ECHILD-style empty reap is
-        // expected there too and must not log as an error.
-        if (pid == -1 && errno != ECHILD && monitor_.get_tracing_state() != STOPPED &&
-            monitor_.get_tracing_state() != WATCHING) {
+        if (pid == -1 && errno != ECHILD && monitor_.get_tracing_state() != STOPPED) {
             PLOGE("waitpid");
         }
     }
@@ -810,12 +785,18 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
             PLOGE("geteventmsg on parent %d", pid);
         }
     }
-    // Case 2: Init has paused in response to our PTRACE_INTERRUPT stop request.
-    else if (pid == 1 && stopped_with(status, SIGTRAP, PTRACE_EVENT_STOP) &&
-             monitor_.get_tracing_state() == STOPPING) {
-        LOGI("init process safely paused, detaching");
-        if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) PLOGE("detach init failed");
-        monitor_.notify_init_detached();
+    // Case 2: Init or a stub parent has paused in response to our PTRACE_INTERRUPT stop request.
+    else if (stopped_with(status, SIGTRAP, PTRACE_EVENT_STOP) &&
+             monitor_.get_tracing_state() != TRACING) {
+        if (pid == 1) {
+            LOGI("init process safely paused, detaching");
+            if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) PLOGE("detach init failed");
+            monitor_.notify_init_detached();
+        } else {
+            LOGI("detaching stub process %d on monitor stop", pid);
+            if (ptrace(PTRACE_DETACH, pid, 0, 0) == -1) PLOGE("detach stub %d failed", pid);
+            stub_processes_.erase(pid);
+        }
         return;
     }
     // Case 3: An intermediate stub process died naturally or crashed.
@@ -828,6 +809,7 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
     // Case 4: The parent was stopped by a standard POSIX signal.
     // We must act as a proxy: deciding whether to suppress the signal or inject it back.
     if (WIFSTOPPED(status)) {
+        int forward_sig = 0;
         // WPTEVENT == 0 guarantees this is a standard signal, not a ptrace internal event.
         if (WPTEVENT(status) == 0) {
             int sig = WSTOPSIG(status);
@@ -848,13 +830,27 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
             // Pass all other signals (like SIGTERM, SIGUSR1) back to the process unaltered.
             else {
                 LOGW("passing signal %s (%d) through to parent %d", sigabbrev_np(sig), sig, pid);
-                ptrace(PTRACE_CONT, pid, 0, sig);
-                return;
+                forward_sig = sig;
             }
         }
 
+        if (monitor_.get_tracing_state() != TRACING) {
+            if (pid == 1) {
+                LOGI("detaching init on stop");
+                if (ptrace(PTRACE_DETACH, 1, 0, forward_sig) == -1) PLOGE("detach init failed");
+                monitor_.notify_init_detached();
+            } else {
+                LOGI("detaching stub process %d on stop", pid);
+                if (ptrace(PTRACE_DETACH, pid, 0, forward_sig) == -1) {
+                    PLOGE("detach stub %d failed", pid);
+                }
+                stub_processes_.erase(pid);
+            }
+            return;
+        }
+
         // Resume the process for suppressed signals or any other benign ptrace stops.
-        ptrace(PTRACE_CONT, pid, 0, 0);
+        ptrace(PTRACE_CONT, pid, 0, forward_sig);
     }
 }
 
@@ -867,6 +863,21 @@ void AppMonitor::SigChldHandler::handleNewProcess(int pid, int status) {
         return;
     }
 
+    int resume_sig = 0;
+    if (WIFSTOPPED(status) && WPTEVENT(status) == 0) {
+        int sig = WSTOPSIG(status);
+        if (sig != SIGSTOP && sig != SIGTRAP) {
+            resume_sig = sig;
+        }
+    }
+
+    if (monitor_.get_tracing_state() != TRACING) {
+        if (WIFSTOPPED(status)) {
+            ptrace(PTRACE_DETACH, pid, 0, resume_sig);
+        }
+        return;
+    }
+
     LOGV("new process %d discovered and attached", pid);
     process_.emplace(pid);
 
@@ -875,14 +886,6 @@ void AppMonitor::SigChldHandler::handleNewProcess(int pid, int status) {
         PLOGE("set PTRACE_O_TRACEEXEC on new process %d", pid);
     }
 
-    // Forward any non-stop signal that arrived right after fork.
-    int resume_sig = 0;
-    if (WIFSTOPPED(status) && WPTEVENT(status) == 0) {
-        int sig = WSTOPSIG(status);
-        if (sig != SIGSTOP && sig != SIGTRAP) {
-            resume_sig = sig;
-        }
-    }
     ptrace(PTRACE_CONT, pid, 0, resume_sig);
 }
 
@@ -893,6 +896,24 @@ void AppMonitor::SigChldHandler::handleNewProcess(int pid, int status) {
  * being forked and it calling execve().
  */
 void AppMonitor::SigChldHandler::handleTracedProcess(int pid, int &status) {
+    if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        process_.erase(pid);
+        return;
+    }
+
+    if (monitor_.get_tracing_state() != TRACING) {
+        process_.erase(pid);
+        if (WIFSTOPPED(status)) {
+            int resume_sig = 0;
+            if (WPTEVENT(status) == 0) {
+                int sig = WSTOPSIG(status);
+                if (sig != SIGSTOP && sig != SIGTRAP) resume_sig = sig;
+            }
+            ptrace(PTRACE_DETACH, pid, 0, resume_sig);
+        }
+        return;
+    }
+
     bool keep_attached = false;
 
     // The process has called execve(). We must now identify it.
@@ -1067,6 +1088,11 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
                 kill(pid, SIGCONT);
             }
 
+            if (is_zygote) {
+                monitor_.reset_boot_milestones();
+            } else if (is_hyos_spawner) {
+                monitor_.mark_hyos_spawner_ready();
+            }
             handled = true;
         } else {
             LOGE("target %d failed to enter SIGSTOP, status: %s; detaching to avoid hang", pid,
@@ -1078,5 +1104,6 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
 
     // Ensure state transitions (like zygote_injected flags) are flushed to disk.
     monitor_.update_status();
+    monitor_.try_auto_detach_init();
     return handled;
 }

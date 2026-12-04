@@ -6,12 +6,7 @@
 
 // Defines common data structures used across the monitor application.
 
-// WATCHING is appended last so the existing values keep their numbers. It means the
-// monitor has detached from init after a successful injection and is waiting on a pidfd
-// for the zygote to exit, at which point it re-seizes init. Injection is healthy in this
-// state, so for status purposes it counts as active, like TRACING; for ptrace purposes
-// init is not seized, like STOPPED.
-enum TracingState { TRACING = 1, STOPPING, STOPPED, EXITING, WATCHING };
+enum TracingState { TRACING = 1, STOPPING, STOPPED, EXITING };
 
 struct Status {
     bool supported = false;
